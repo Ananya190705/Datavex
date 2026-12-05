@@ -1,0 +1,29 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# Node
+node_modules/
+dist/
+build/
+
+# Local storage and databases
+storage/
+*.db
+*.sqlite
+*.sqlite3
+
+# IDE
+.vscode/
+
+# Generated files
+*.log
+backend.zip
