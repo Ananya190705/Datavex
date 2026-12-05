@@ -1,8 +1,11 @@
 
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 
 from ..ingestion.secret_redactor import redact_secrets
-from ..models import CallEdge
+from ..models import CallEdge, Project
+from ..ingestion.file_filter import collect_indexable_files, safe_read_text
 from ..vectorstore.chroma import (
     query_project_chunks,
 )
@@ -17,6 +20,136 @@ MAX_CONTEXT_CHUNKS = 12
 MAX_CHUNKS_PER_FILE = 3
 MAX_CHUNK_CHARS = 1400
 MAX_CALL_EDGES = 30
+CODE_FILE_EXTENSIONS = {
+    ".c", ".cc", ".cpp", ".cs", ".css", ".go", ".h", ".hpp",
+    ".html", ".htm", ".java", ".js", ".jsx", ".kt", ".php",
+    ".py", ".rb", ".rs", ".scss", ".sh", ".sql", ".swift",
+    ".ts", ".tsx", ".vue",
+}
+
+
+INSPECTION_PLANNER_PROMPT = """
+You are deciding what repository information is needed to answer a user's
+question. Choose zero or more repository inspection actions. Do not answer the
+question. Use only these actions:
+- {"tool":"list_files","path":"."}
+- {"tool":"read_file","path":"relative/path"}
+- {"tool":"search_code","query":"text to find"}
+- {"tool":"count_lines","path":"relative/path or ."}
+Return JSON: {"actions":[...]} . Use count_lines for file or repository totals,
+read_file for questions about a named file, and search_code to find behavior.
+Do not request broad reads when a focused search or file read is enough.
+"""
+
+
+def _run_repository_inspection(
+    db: Session,
+    llm: LLMProvider,
+    project_id: int,
+    question: str,
+) -> tuple[str, list[dict]]:
+    project = db.query(Project).filter(Project.id == project_id).first()
+    if not project or not project.local_path:
+        return "", []
+
+    repo_root = Path(project.local_path).resolve()
+    if not repo_root.is_dir():
+        return "", []
+
+    files = collect_indexable_files(repo_root)
+    file_names = [path.as_posix() for path in files]
+    planner_input = (
+        f"Question: {redact_secrets(question)}\n\n"
+        "Available repository files:\n"
+        + "\n".join(file_names)
+    )
+    try:
+        plan = llm.generate_json(
+            INSPECTION_PLANNER_PROMPT,
+            planner_input,
+        )
+    except Exception as exc:
+        print(f"[ASK] Repository inspection planning skipped: {exc}", flush=True)
+        return "", []
+
+    allowed = {path.as_posix(): path for path in files}
+    actions = plan.get("actions", [])
+    if not isinstance(actions, list):
+        return "", []
+
+    outputs = []
+    inspected_evidence = []
+    for action in actions[:4]:
+        if not isinstance(action, dict):
+            continue
+        tool = action.get("tool")
+        path_text = str(action.get("path") or ".").replace("\\", "/")
+        if path_text == ".":
+            selected = files
+        else:
+            selected = [allowed[path_text]] if path_text in allowed else []
+
+        if tool == "list_files":
+            outputs.append("Repository files:\n" + "\n".join(file_names[:300]))
+        elif tool == "count_lines":
+            if path_text == ".":
+                targets = [p for p in files if p.suffix.lower() in CODE_FILE_EXTENSIONS]
+                label = "source files"
+            else:
+                targets = selected
+                label = path_text
+            total = 0
+            counted = 0
+            for relative_path in targets:
+                content = safe_read_text(repo_root / relative_path)
+                if content is not None:
+                    total += len(content.splitlines())
+                    counted += 1
+            outputs.append(
+                f"Line count for {label}: {total} physical lines across "
+                f"{counted} indexed files. Treat repository-wide totals as "
+                "approximate because ingestion applies file exclusions and limits."
+            )
+        elif tool == "read_file" and selected:
+            relative_path = selected[0]
+            content = safe_read_text(repo_root / relative_path)
+            if content is not None:
+                snippet = redact_secrets(content)[:8000]
+                outputs.append(f"File {relative_path.as_posix()}:\n{snippet}")
+                inspected_evidence.append({
+                    "file_path": relative_path.as_posix(),
+                    "symbol_name": None,
+                    "symbol_type": "repository_file",
+                    "start_line": 1,
+                    "end_line": len(content.splitlines()),
+                    "snippet": snippet,
+                })
+        elif tool == "search_code":
+            query = str(action.get("query") or "").strip().lower()
+            if not query:
+                continue
+            matches = []
+            for relative_path in files:
+                content = safe_read_text(repo_root / relative_path)
+                if content is None:
+                    continue
+                lines = content.splitlines()
+                for line_number, line in enumerate(lines, start=1):
+                    if query in line.lower():
+                        matches.append((relative_path, line_number, line))
+                        if len(matches) >= 30:
+                            break
+                if len(matches) >= 30:
+                    break
+            match_text = "\n".join(
+                f"{path.as_posix()}:{line_number}: {line}"
+                for path, line_number, line in matches
+            ) or "No matches found."
+            outputs.append(f"Search results for {query}:\n{match_text}")
+
+    if outputs:
+        return "\n\n".join(outputs), inspected_evidence
+    return "", inspected_evidence
 
 
 # ============================================================
@@ -138,6 +271,16 @@ def answer_functional_question(
     question: str,
     top_k: int = 6,
 ):
+
+    # Let the model request repository inspection when the question needs
+    # information beyond the semantic snippets. The existing RAG path remains
+    # in place for ordinary functional questions.
+    inspection_context, inspection_evidence = _run_repository_inspection(
+        db=db,
+        llm=llm,
+        project_id=project_id,
+        question=question,
+    )
 
     # --------------------------------------------------------
     # 1. Generate question embedding
@@ -306,6 +449,8 @@ def answer_functional_question(
             f"Code:\n{safe_snippet}"
         )
 
+    evidence.extend(inspection_evidence)
+
     # --------------------------------------------------------
     # 8. Prepare call graph context
     # --------------------------------------------------------
@@ -329,7 +474,7 @@ def answer_functional_question(
     # 9. Handle missing evidence
     # --------------------------------------------------------
 
-    if not evidence:
+    if not evidence and not inspection_context:
 
         return {
             "answer": (
@@ -356,6 +501,9 @@ def answer_functional_question(
 
         + "\n\nCall Graph Relationships:\n"
         + edge_section
+
+        + "\n\nRepository Inspection Results:\n"
+        + (inspection_context or "No additional repository inspection was needed.")
 
         + "\n\nANALYSIS INSTRUCTIONS:\n"
 
